@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.env
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Data (large; download via scripts)
+data/raw/
+data/processed/
+*.parquet
+
+# Experiment outputs (optional: comment out if you want small metrics on GitHub)
+artifacts/models/
+artifacts/logs/
+# keep empty dirs structure via .gitkeep if needed
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local env
+.env.local
