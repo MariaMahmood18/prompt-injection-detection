@@ -1,0 +1,30 @@
+# Offline plumbing check on a SYNTHETIC fixture (no network, no model download).
+# Results are meaningless scientifically; NotInject here is a placeholder.
+extends: configs/default.yaml
+seeds: [42, 43]
+paths:
+  data_raw: data/raw_fixture
+  data_processed: data/processed_fixture
+  models: artifacts_fixture/models
+  results: artifacts_fixture/results
+  figures: artifacts_fixture/figures
+  logs: artifacts_fixture/logs
+  cache: artifacts_fixture/cache
+datasets:
+  primary:
+    max_train_samples: null
+    max_test_samples: null
+  notinject:
+    local_path: data/raw_fixture/notinject.jsonl
+    allow_placeholder: true
+  external:
+    - {name: synth, hf_id: "-", split: test}
+features:
+  surface:
+    tfidf: {max_features: 800}
+    char_tfidf: {max_features: 400}
+  semantic: {backend: hashing}
+models:
+  stacked: {n_estimators: 60, n_splits: 3}
+evaluation:
+  bootstrap_n: 100

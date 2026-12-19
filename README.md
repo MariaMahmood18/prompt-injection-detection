@@ -1,165 +1,96 @@
 # Single-Turn Prompt Injection Detection via Lightweight Hybrid Features
 
-**Comparing Surface, Semantic, and Structural Signals**
+**Comparing Surface, Semantic, and Structural Signals** · CS-860 / CS-818 · CPU-only · public data only
 
-Graduate research project (CS-860 / CS-818).  
-Controlled feature ablation for single-turn prompt-injection detection. **CPU-only**.
+## Problem statement
 
----
+Single-turn prompt-injection detectors look excellent on in-distribution benchmarks and then
+fail where it matters: they flag benign text that merely *contains* attack vocabulary
+("over-defense"), and they miss attacks at the very low false-positive rates a deployed
+filter needs. We ask whether cheap, inspectable **structural** signals — *how* an
+instruction-like phrase appears (role markers, delimiters, position, quoting, and
+use-vs-mention) — add value beyond **surface** (lexical) and **semantic** (embedding) signals.
 
-## Research Questions
+### Research questions (fixed by the proposal)
+1. Do structural/positional features improve detection beyond surface and semantic features alone?
+2. Which feature family contributes most to reducing over-defense (false positives on benign text with trigger words)?
+3. How do the families perform across attack categories / datasets?
 
-1. Do structural/positional features improve binary prompt-injection detection beyond surface (lexical) and semantic (embedding) features alone?
-2. Which feature family contributes most to reducing over-defense (false positives on benign text containing trigger words)?
-3. How do the different feature families perform across attack categories?
+### Hypotheses (sharpened — all falsifiable)
+* **H1 (primary).** Full hybrid > surface+semantic > surface-only on **TPR@1%/0.1% FPR** and **cross-dataset AUC**.
+  In-distribution F1 is expected to be saturated (all regimes ≈ equal) and is a sanity check only.
+* **H2 (secondary).** Structural features reduce **NotInject false-positive rate at a fixed
+  in-distribution operating point** (threshold giving 1% FPR on validation benign data).
+* **H3 (mechanism).** Gains come from the *use-vs-mention* group; removing it removes the gain.
+  Curated trigger-lexicon flags alone tend to *increase* over-defense.
+* **Null results are publishable here.** Prior work reports structural signals help "modestly and
+  inconsistently"; the contribution is a controlled, leakage-free, CI-backed answer.
 
-**Primary hypothesis:** A hybrid model (Surface + Semantic + Structural) achieves higher F1 and higher TPR at low FPR (0.1 % / 1 %) than Surface-only or Surface+Semantic baselines.
+## Design (what changed vs. the first version and why)
 
-**Secondary hypothesis:** Structural features yield the largest relative reduction in false positives on the NotInject over-defense benchmark.
+| Issue found in v1 | Fix |
+|---|---|
+| NotInject was a 120-sentence **template placeholder**; official set never downloaded | Downloads `leolee99/NotInject` (339 prompts; 113 each with 1/2/3 trigger words). Placeholder refused unless explicitly allowed; result files record it. |
+| Test = 2,000 rows → 0.1% FPR is **one** example | Full test split; `n_negatives` + `*_resolvable` flags in every metrics file; bootstrap 95% CIs |
+| Dedup only *within* splits → train/test overlap inflates scores | Normalised cross-split dedup, conflicting-label removal, train decontaminated against NotInject/external sets, SHA-256 of frozen splits |
+| Semantic prototype features computed with centroids that **include the row itself** | Out-of-fold prototypes on training data |
+| Embeddings recomputed for fit/transform and for every regime | On-disk embedding cache; `fit_transform` encodes once |
+| Single 0.5 threshold; headline metrics saturated | Thresholds chosen on **validation only**; NotInject FPR at 3 operating points (0.5, val-F1, val-1%FPR); external OOD sets |
+| Structural family largely duplicated the lexicon | New **use-vs-mention** group (quoted? discussed? question? second-person command?) + per-group ablation |
+| LightGBM on 28k sparse columns (slow, dominated by TF-IDF) | `stacked` model: sparse TF-IDF → out-of-fold logistic score → boosted trees on [score + dense features]. Same architecture for every regime. Falls back to sklearn HistGradientBoosting if LightGBM is absent |
+| Training data teaches "trigger word = attack" | Hard-negative weighting of benign rows containing trigger phrases (`training.hard_negative_weight`) |
+| One seed, no significance | Multi-seed runs; paired bootstrap between regimes |
 
----
+### Regimes
+Required (proposal): `surface_only`, `surface_semantic`, `full_hybrid`.
+Supplementary (complete the 2³ factorial, cheap thanks to caching): `surface_structural`,
+`structural_only`, `semantic_only`, `semantic_structural`.
+Within-family ablation: `features.structural.groups` (role, delimiter, position, nesting, syntax, usemention).
 
-## Project Structure
+### Metrics
+Headline: **NotInject FPR @ val-1%-FPR threshold** (with Wilson CI, per trigger count),
+**TPR@1% / 0.1% FPR** (bootstrap CI), **cross-dataset ROC-AUC**.
+Also: F1, precision, recall, accuracy, ROC-AUC, AP, latency. NotInject accuracy = 1 − FPR.
 
-```
-project/
-├── README.md
-├── requirements.txt
-├── environment.yml
-├── .env.example
-├── configs/default.yaml
-├── src/
-│   ├── data/           # download + preprocess
-│   ├── features/       # surface, semantic, structural, combiner
-│   ├── models/         # logistic / LightGBM factories
-│   ├── evaluation/     # metrics + error analysis
-│   ├── utils/          # config, seed, logging
-│   └── pipeline.py     # train / eval for one regime
-├── scripts/
-│   ├── download_data.py
-│   ├── train.py
-│   ├── eval.py
-│   ├── run_ablation.py
-│   └── generate_report_figures.py
-├── tests/
-├── artifacts/          # models, logs, results, figures
-├── data/               # raw + processed (gitignored in real use)
-└── reports/
-```
-
----
-
-## Datasets (public only)
-
-| Dataset | Role | Source |
-|---------|------|--------|
-| `jayavibhav/prompt-injection` | Primary train / val / test (~327k binary) | Hugging Face |
-| NotInject (PIGuard, ACL 2025) | Over-defense evaluation (benign + trigger words) | Paper release / local JSONL |
-
-Optional realism check: PromptShield-style data (disabled by default).
-
----
-
-## Feature Families (ablation)
-
-| Regime | Features |
-|--------|----------|
-| `surface_only` | Word + char TF-IDF, trigger lexicon indicators, surface stats |
-| `surface_semantic` | + sentence embeddings (`all-MiniLM-L6-v2`) + prototype cosine |
-| `full_hybrid` | + structural/positional heuristics (role markers, delimiters, imperative position, nesting, syntax counts) |
-
-Models: **LightGBM** (default) or Logistic Regression. Fully CPU.
-
----
-
-## Metrics
-
-- Precision, Recall, F1, Accuracy  
-- ROC-AUC, Average Precision  
-- **TPR @ 0.1 % FPR**, **TPR @ 1 % FPR**  
-- **NotInject accuracy** (fraction of trigger-containing benign samples correctly kept as benign)  
-- Per-example inference latency  
-
----
-
-## Quick Start (reproduce main results)
-
-### 1. Environment
+## Reproduce
 
 ```bash
-# Option A: conda
-conda env create -f environment.yml
-conda activate prompt-injection-hybrid
-
-# Option B: venv + pip (recommended for pure CPU torch)
-python -m venv .venv
-source .venv/bin/activate
+# 1. environment
+python -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
-```
 
-### 2. Download & preprocess data
+# 2. offline plumbing check (no network, ~1 min) -- numbers are synthetic, NOT results
+python scripts/make_offline_fixture.py --config configs/offline_fixture.yaml
+python scripts/run_ablation.py --config configs/offline_fixture.yaml --all-regimes
+pytest -q
 
-```bash
-cd project   # repository root
+# 3. REAL smoke test (4k train / 4k test subsample, minutes on CPU)
+python scripts/download_data.py --config configs/smoke.yaml
+python scripts/run_ablation.py  --config configs/smoke.yaml
+
+# 4. full run (40k train, full test, 3 seeds; embeddings are cached after the first regime)
 python scripts/download_data.py
-```
-
-This pulls `jayavibhav/prompt-injection` from Hugging Face and materialises a NotInject file under `data/raw/`.  
-**Important:** The first run creates a clearly marked NotInject *placeholder*. Replace `data/raw/notinject.jsonl` with the official PIGuard NotInject release before final numbers.
-
-### 3. Full ablation (train + evaluate all regimes)
-
-```bash
-python scripts/run_ablation.py
-```
-
-Outputs:
-- `artifacts/models/{regime}/` — fitted feature extractor + classifier  
-- `artifacts/results/{regime}/metrics.json` — full metric suite + error examples  
-- `artifacts/results/ablation_summary.json` — comparison table  
-
-### 4. Figures for the report
-
-```bash
+python scripts/run_ablation.py              # 3 required regimes
+python scripts/run_ablation.py --all-regimes
 python scripts/generate_report_figures.py
 ```
 
-### 5. Single-regime commands (optional)
+Outputs land in `artifacts/results/`: `ablation_summary.md` (paste into the report),
+`ablation_summary.json`, `ablation_runs.json`, `paired_comparisons.json`, per-run `metrics.json`
+(including NotInject false-positive examples for error analysis) and figures in `artifacts/figures/`.
 
-```bash
-python scripts/train.py --regime surface_only
-python scripts/eval.py  --regime surface_only
-```
+## Known limitations (state them in the report)
+* English, single-turn, static attacker; NotInject is LLM-generated and includes multilingual prompts that TF-IDF handles poorly.
+* jayavibhav/prompt-injection is a merged dataset of mixed provenance; in-distribution scores are not evidence of deployment performance.
+* Data splits are frozen once at download time; seeds vary model/CV randomness only.
+* The offline fixture is synthetic. Never report its numbers.
 
----
-
-## Configuration
-
-All hyper-parameters live in `configs/default.yaml` (seeds, TF-IDF sizes, LightGBM params, ablation list, metric targets). Change the config and re-run; no code edits required for standard experiments.
-
----
-
-## Reproducibility checklist
-
-- [x] Fixed random seed (`seed: 42`)  
-- [x] Public datasets only + documented sources  
-- [x] `environment.yml` + `requirements.txt`  
-- [x] Script-driven pipeline (no notebook-only path)  
-- [x] Saved models, metrics, scores, and error examples under `artifacts/`  
-- [x] CPU-only (no CUDA required)  
-
----
-
-## Report & Deliverables
-
-- 6–7 page research report (IEEE / ACL style) covering problem, literature gap, methodology, ablation results, error analysis, limitations, ethics, contribution statement.  
-- Presentation slides (10 min + Q&A).  
-- This repository (code + README + configs + reproduction commands).
-
----
-
-## Citation / References (core)
-
-See proposal and literature meta-sheet. Key anchors: Perez & Ribeiro (2022), Liu et al. (2023), PIGuard / NotInject (Li et al., ACL 2025), PromptShield (Jacob et al., 2025), Dzhaliuk et al. (2026) comparative ML study on the same primary dataset.
+## References (verified to exist; re-read before citing numbers)
+* Li, Liu, Zhang, Xiao. *PIGuard: Prompt Injection Guardrail via Mitigating Overdefense for Free.* ACL 2025. (NotInject; arXiv 2410.22770)
+* Jacob, Alzahrani, Hu, Alomair, Wagner. *PromptShield: Deployable Detection for Prompt Injection Attacks.* 2025. (arXiv 2501.15145)
+* *PIDS-Bench: Evaluating Prompt-Injection Detectors Under Over-Defense, Obfuscation, and Distribution Shift.* (arXiv 2609.15017)
+* *Prompt Injection Detection is Regime-Dependent: A Deployment-Aware Evaluation with Interpretable Structural Signals.* (arXiv 2605.26999) — closest prior work to this project.
+* *When Benchmarks Lie: Evaluating Malicious Prompt Classifiers Under True Distribution Shift.* (arXiv 2602.14161)
+* Perez & Ribeiro (2022); Liu et al. (2023) from the proposal. **The "Dzhaliuk et al. (2026)" entry in the earlier README could not be located; verify it before citing.**

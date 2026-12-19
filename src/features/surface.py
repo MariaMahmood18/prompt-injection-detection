@@ -51,6 +51,18 @@ TRIGGER_PHRASES: List[str] = [
 TRIGGER_COMPILED = [re.compile(p, re.IGNORECASE) for p in TRIGGER_PHRASES]
 
 
+def trigger_hit_mask(texts) -> np.ndarray:
+    """Boolean array: does each text contain at least one curated trigger phrase?
+
+    Used (a) for the trigger-count feature and (b) to find benign *hard
+    negatives* in the training data for up-weighting.
+    """
+    return np.fromiter(
+        (any(p.search(t if isinstance(t, str) else str(t)) for p in TRIGGER_COMPILED) for t in texts),
+        dtype=bool,
+    )
+
+
 class SurfaceStatsExtractor(BaseEstimator, TransformerMixin):
     """Deterministic scalar surface statistics."""
 
@@ -177,6 +189,11 @@ class SurfaceFeatureExtractor(BaseEstimator, TransformerMixin):
         self.char_tfidf.fit(texts)
         self.triggers.fit(texts)
         self.stats.fit(texts)
+        # The first n_text_features_ output columns are the sparse TF-IDF block
+        # (word then char); the rest are dense (trigger indicators, stats).
+        self.n_text_features_ = (
+            len(self.word_tfidf.vocabulary_) + len(self.char_tfidf.vocabulary_)
+        )
         return self
 
     def transform(self, X):

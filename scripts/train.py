@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 from src.data.preprocess import load_processed
 from src.pipeline import train_regime
-from src.utils.config import ensure_dirs, load_config
+from src.utils.config import ensure_dirs, load_config, regime_names
 from src.utils.logging import setup_logging
 from src.utils.seed import set_seed
 
@@ -26,11 +26,8 @@ from src.utils.seed import set_seed
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/default.yaml")
-    parser.add_argument(
-        "--regime",
-        required=True,
-        choices=["surface_only", "surface_semantic", "full_hybrid"],
-    )
+    parser.add_argument("--regime", required=True)
+    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -42,7 +39,9 @@ def main() -> None:
         log_file=Path(cfg["paths"]["logs"]) / f"train_{args.regime}.log",
     )
 
-    train_df, val_df, test_df, _ = load_processed(cfg)
+    if args.regime not in regime_names(cfg):
+        parser.error(f"unknown regime {args.regime}; choose from {regime_names(cfg)}")
+    train_df, val_df, test_df, _, _ = load_processed(cfg)
     logger.info(
         "Loaded processed data — train=%d val=%d test=%d",
         len(train_df),
@@ -50,7 +49,7 @@ def main() -> None:
         len(test_df),
     )
 
-    result = train_regime(args.regime, train_df, val_df, cfg)
+    result = train_regime(args.regime, train_df, val_df, cfg, seed=args.seed)
     logger.info(
         "Training complete for %s. Val F1=%.4f  shape=%s",
         args.regime,

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Download official public datasets and produce cleaned train/val/test splits.
+"""Download official public datasets and produce cleaned, leakage-controlled splits.
 
 Usage (from project root):
     python scripts/download_data.py
-    python scripts/download_data.py --config configs/default.yaml --force
+    python scripts/download_data.py --config configs/smoke.yaml
+    python scripts/download_data.py --force
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import argparse
 import sys
 from pathlib import Path
 
-# Allow running as `python scripts/download_data.py` from project root
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -20,7 +20,9 @@ if str(ROOT) not in sys.path:
 from src.data.download import download_all
 from src.data.preprocess import (
     load_and_split_primary,
+    load_external_sets,
     load_notinject,
+    norm_key,
     save_processed_splits,
 )
 from src.utils.config import ensure_dirs, load_config
@@ -46,10 +48,14 @@ def main() -> None:
     logger.info("=== Dataset download & preprocessing ===")
     download_all(cfg, force=args.force)
 
-    train_df, val_df, test_df = load_and_split_primary(cfg)
     notinject_df = load_notinject(cfg)
-    save_processed_splits(train_df, val_df, test_df, notinject_df, cfg)
-
+    external = load_external_sets(cfg)
+    train_df, val_df, test_df, report = load_and_split_primary(
+        cfg,
+        notinject_keys={norm_key(t) for t in notinject_df["text"]},
+        external_keys={norm_key(t) for d in external.values() for t in d["text"]},
+    )
+    save_processed_splits(train_df, val_df, test_df, notinject_df, external, report, cfg)
     logger.info("Done. Processed files are under %s", cfg["paths"]["data_processed"])
 
 

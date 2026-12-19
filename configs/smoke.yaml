@@ -1,0 +1,35 @@
+# Smoke profile: finishes in a few minutes on a laptop CPU.
+# Usage: python scripts/download_data.py --config configs/smoke.yaml
+#        python scripts/run_ablation.py  --config configs/smoke.yaml
+# Numbers from this profile are for pipeline checks only, not for the report.
+extends: configs/default.yaml
+
+seeds: [42]
+
+paths:
+  data_processed: data/processed_smoke
+  models: artifacts_smoke/models
+  results: artifacts_smoke/results
+  figures: artifacts_smoke/figures
+  logs: artifacts_smoke/logs
+  cache: artifacts/cache
+
+datasets:
+  primary:
+    max_train_samples: 4000
+    max_test_samples: 4000
+
+features:
+  surface:
+    tfidf:
+      max_features: 5000
+    char_tfidf:
+      max_features: 2000
+
+models:
+  stacked:
+    n_estimators: 120
+    n_splits: 3
+
+evaluation:
+  bootstrap_n: 100

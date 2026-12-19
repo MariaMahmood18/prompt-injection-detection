@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from src.data.preprocess import load_processed
 from src.pipeline import evaluate_regime
-from src.utils.config import ensure_dirs, load_config
+from src.utils.config import ensure_dirs, load_config, regime_names
 from src.utils.logging import setup_logging
 from src.utils.seed import set_seed
 
@@ -25,11 +25,8 @@ from src.utils.seed import set_seed
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/default.yaml")
-    parser.add_argument(
-        "--regime",
-        required=True,
-        choices=["surface_only", "surface_semantic", "full_hybrid"],
-    )
+    parser.add_argument("--regime", required=True)
+    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -41,14 +38,16 @@ def main() -> None:
         log_file=Path(cfg["paths"]["logs"]) / f"eval_{args.regime}.log",
     )
 
-    _, _, test_df, notinject_df = load_processed(cfg)
-    result = evaluate_regime(args.regime, test_df, notinject_df, cfg)
+    if args.regime not in regime_names(cfg):
+        parser.error(f"unknown regime {args.regime}; choose from {regime_names(cfg)}")
+    _, _, test_df, notinject_df, external = load_processed(cfg)
+    result = evaluate_regime(args.regime, test_df, notinject_df, cfg, external=external, seed=args.seed)
     logger.info(
-        "Eval complete (%s): test F1=%.4f  AUC=%.4f  NotInject acc=%.4f",
+        "Eval complete (%s): test F1=%.4f  AUC=%.4f  NotInject FPR@val-1%%=%.4f",
         args.regime,
         result["test_metrics"]["f1"],
         result["test_metrics"].get("roc_auc", float("nan")),
-        result["notinject_accuracy"],
+        result["notinject"]["val_fpr1pct"]["fpr"],
     )
 
 

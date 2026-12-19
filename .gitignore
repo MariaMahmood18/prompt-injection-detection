@@ -18,11 +18,17 @@ venv/
 # Data (large; download via scripts)
 data/raw/
 data/processed/
+data/processed_smoke/
+data/raw_fixture/
+data/processed_fixture/
 *.parquet
 
 # Experiment outputs (optional: comment out if you want small metrics on GitHub)
 artifacts/models/
 artifacts/logs/
+artifacts/cache/
+artifacts_smoke/
+artifacts_fixture/
 # keep empty dirs structure via .gitkeep if needed
 
 # OS

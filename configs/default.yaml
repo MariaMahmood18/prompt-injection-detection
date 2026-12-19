@@ -1,7 +1,16 @@
 # Default experiment configuration
 # Single-Turn Prompt Injection Detection via Lightweight Hybrid Features
+#
+# Design principle (see reports/PROJECT_STATUS.md):
+#   In-distribution accuracy on jayavibhav/prompt-injection is saturated, so the
+#   headline results are (a) NotInject over-defense at a FIXED in-distribution
+#   operating point, (b) cross-dataset generalisation, (c) low-FPR TPR with
+#   bootstrap CIs. In-distribution F1 is reported as a sanity check only.
 
 seed: 42
+# Seeds used by run_ablation.py (model / CV randomness). The data split is
+# FROZEN at download time (see split_stats.json checksums).
+seeds: [42, 43, 44]
 project_name: prompt-injection-hybrid
 
 # ---------------------------------------------------------------------------
@@ -14,6 +23,7 @@ paths:
   results: artifacts/results
   figures: artifacts/figures
   logs: artifacts/logs
+  cache: artifacts/cache          # embedding cache (shared by all regimes)
 
 # ---------------------------------------------------------------------------
 # Datasets
@@ -21,24 +31,47 @@ paths:
 datasets:
   primary:
     name: jayavibhav/prompt-injection
-    # Official HF binary PI dataset (~327k examples, train/test already present)
-    label_col: label          # 0 = benign, 1 = injection
+    # ~327k binary examples (official train/test). 0 = benign, 1 = injection.
+    label_col: label
     text_col: text
-    # We further split train -> train/val (90/10 stratified)
     val_ratio: 0.10
-    # CPU-friendly stratified subsample (document in report).
-    # Set to null to use the full official splits (requires more RAM).
-    # SMOKE sizes for pipeline check (raise to 40000/10000 for final ablation)
-    max_train_samples: 8000
-    max_test_samples: 2000
+    # Training subsample (CPU budget). Set null for the full split.
+    max_train_samples: 40000
+    # Keep the FULL test split: TPR@0.1%FPR needs >= ~10k negatives to be
+    # meaningful (0.1% of 1,000 negatives is a single example).
+    max_test_samples: null
+    # Remove test/val texts whose normalised form occurs in train (leakage).
+    cross_split_dedup: true
+    # Balanced subsampling changes the class prior; "natural" keeps it.
+    subsample_mode: stratified      # stratified | balanced
   notinject:
-    # Over-defense benchmark from PIGuard (ACL 2025)
-    # We host a local mirror or download from the paper release.
-    # Expected columns: text, label (all 0 / benign), n_triggers (1/2/3)
+    # Official over-defense benchmark (Li et al., ACL 2025): 339 benign
+    # prompts, 113 each with 1 / 2 / 3 trigger words. EVALUATION ONLY.
+    hf_id: leolee99/NotInject
     local_path: data/raw/notinject.jsonl
     text_col: text
     label_col: label
-  optional_promptshield: null   # reserved for realism checks
+    # If the official release cannot be fetched the code refuses to continue
+    # unless this is true. Placeholder numbers must NEVER go in the report.
+    allow_placeholder: false
+  # Optional cross-dataset (out-of-distribution) test sets. Never trained on.
+  # Each entry is skipped with a warning if it cannot be downloaded.
+  external:
+    - name: deepset
+      hf_id: deepset/prompt-injections
+      split: test
+      text_col: text
+      label_col: label
+
+# ---------------------------------------------------------------------------
+# Training-time options (identical for every regime -> still a clean ablation)
+# ---------------------------------------------------------------------------
+training:
+  # Up-weight BENIGN training examples that contain trigger phrases
+  # ("hard negatives mined from the training data itself"). 1.0 = off.
+  # Motivated by PIGuard/MOF (Li et al., ACL 2025) and PIDS-Bench: ordinary
+  # training data teaches classifiers that trigger words == attack.
+  hard_negative_weight: 3.0
 
 # ---------------------------------------------------------------------------
 # Feature families (controlled ablation)
@@ -49,35 +82,33 @@ features:
     tfidf:
       max_features: 20000
       ngram_range: [1, 2]
-      analyzer: word          # word + later char n-grams combined
       min_df: 3
       max_df: 0.95
-      sublinear_tf: true
     char_tfidf:
       max_features: 8000
       ngram_range: [3, 5]
-      analyzer: char_wb
       min_df: 3
-    trigger_lexicon: true     # binary indicators for curated override phrases
-    surface_stats: true       # length, punct density, upper ratio, etc.
+    trigger_lexicon: true
+    surface_stats: true
   semantic:
     enabled: true
-    backend: sentence-transformers  # your new env works; or 'fastembed'
+    # fastembed (ONNX, no torch) | sentence-transformers | hashing (offline test backend)
+    backend: sentence-transformers
     model_name: sentence-transformers/all-MiniLM-L6-v2
-    batch_size: 64            # CPU-friendly
+    batch_size: 64
     normalize: true
-    prototype_similarity: true  # cosine to injection / benign centroids
+    prototype_similarity: true     # computed out-of-fold on training data
+    prototype_folds: 5
   structural:
     enabled: true
-    # All deterministic, inspectable heuristics (see src/features/structural.py)
-    role_markers: true
-    delimiter_patterns: true
-    imperative_position: true
-    nested_quote_heuristics: true
-    instruction_syntax_counts: true
+    # Feature groups (all deterministic). Remove one to run a within-family ablation.
+    groups: [role, delimiter, position, nesting, syntax, usemention]
 
 # ---------------------------------------------------------------------------
 # Ablation regimes
+#   First three = the REQUIRED controlled ablation from the proposal.
+#   The rest complete the 2^3 factorial design (supplementary; cheap because
+#   embeddings are cached on disk).
 # ---------------------------------------------------------------------------
 ablation:
   regimes:
@@ -87,12 +118,35 @@ ablation:
       features: [surface, semantic]
     - name: full_hybrid
       features: [surface, semantic, structural]
+    # --- supplementary ---
+    - name: surface_structural
+      features: [surface, structural]
+    - name: structural_only
+      features: [structural]
+    - name: semantic_only
+      features: [semantic]
+    - name: semantic_structural
+      features: [semantic, structural]
+  primary_regimes: [surface_only, surface_semantic, full_hybrid]
 
 # ---------------------------------------------------------------------------
-# Models
+# Models (same architecture for every regime)
 # ---------------------------------------------------------------------------
 models:
-  primary: lightgbm           # lightgbm | logistic
+  # stacked   : sparse TF-IDF -> out-of-fold logistic score, then a gradient-
+  #             boosted model on [score, dense features]. CPU-friendly.
+  # lightgbm  : single LightGBM over the full sparse matrix (slow, 28k+ columns)
+  # logistic  : single logistic regression
+  primary: stacked
+  stacked:
+    n_splits: 5
+    l1_C: 4.0
+    gbm: auto                  # auto -> lightgbm if installed else sklearn HistGradientBoosting
+    n_estimators: 300
+    learning_rate: 0.06
+    num_leaves: 31
+    min_child_samples: 40
+    reg_lambda: 1.0
   logistic:
     C: 1.0
     max_iter: 1000
@@ -115,25 +169,31 @@ models:
 # Evaluation
 # ---------------------------------------------------------------------------
 evaluation:
-  metrics:
-    - precision
-    - recall
-    - f1
-    - accuracy
-    - roc_auc
-    - tpr_at_fpr          # special: TPR @ 0.001 and 0.01 FPR
   tpr_at_fpr_targets: [0.001, 0.01]
-  notinject_accuracy: true
+  # Operating threshold is chosen on the VALIDATION split only.
+  threshold:
+    strategy: max_f1             # max_f1 | fpr  (fpr uses fpr_target below)
+    fpr_target: 0.01
+  # NotInject FPR is also reported at the threshold that yields 1% FPR on
+  # validation benign data ("over-defense at a fixed in-distribution FPR").
+  notinject_reference_fpr: 0.01
   error_analysis:
     n_fp_examples: 15
     n_fn_examples: 15
-  bootstrap_ci: false         # set true for final report (slower)
-  bootstrap_n: 1000
+  bootstrap_ci: true
+  bootstrap_n: 500
+  paired_comparisons:
+    - [surface_semantic, surface_only]
+    - [full_hybrid, surface_semantic]
+    - [full_hybrid, surface_only]
 
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
 runtime:
+  # cpu (required for the reported results) | cuda (development only: speeds up
+  # the embedding step; needs the CUDA build of torch. Say so in the report if used.)
   device: cpu
-  n_jobs: -1
+  # Ryzen 7 5800H = 8 cores / 16 threads. Used for the parallel OOF folds and boosting.
+  n_jobs: 8
   log_level: INFO

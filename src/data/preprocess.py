@@ -1,10 +1,19 @@
-"""Load, clean, and split the primary + NotInject datasets."""
+"""Load, clean, de-duplicate and split the primary + NotInject + external data.
+
+Leakage controls (the main reason in-distribution scores look "too good"):
+  * exact duplicates removed inside every split (after normalisation),
+  * val/test rows whose normalised text appears in train are DROPPED,
+  * train rows that also appear in NotInject / external sets are DROPPED,
+  * SHA-256 checksums of the frozen processed splits are stored.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -13,7 +22,17 @@ from src.utils.logging import setup_logging
 
 logger = setup_logging(__name__)
 
+_WS = re.compile(r"\s+")
 
+
+def norm_key(text: str) -> str:
+    """Aggressive-but-safe normalisation used ONLY for de-duplication."""
+    return _WS.sub(" ", str(text).lower()).strip()
+
+
+# ---------------------------------------------------------------------------
+# Primary
+# ---------------------------------------------------------------------------
 def _load_primary_parquets(raw_dir: Path) -> Tuple[pd.DataFrame, pd.DataFrame]:
     train_path = raw_dir / "primary_train.parquet"
     test_path = raw_dir / "primary_test.parquet"
@@ -21,29 +40,27 @@ def _load_primary_parquets(raw_dir: Path) -> Tuple[pd.DataFrame, pd.DataFrame]:
         raise FileNotFoundError(
             f"Primary parquets missing under {raw_dir}. Run scripts/download_data.py first."
         )
-    train_df = pd.read_parquet(train_path)
-    test_df = pd.read_parquet(test_path)
-    return train_df, test_df
+    return pd.read_parquet(train_path), pd.read_parquet(test_path)
 
 
-def _normalise_primary(df: pd.DataFrame, text_col: str, label_col: str) -> pd.DataFrame:
-    """Standardise column names and basic cleaning."""
+def _normalise_frame(df: pd.DataFrame, text_col: str = "text", label_col: str = "label") -> pd.DataFrame:
+    """Standardise column names, drop empties, cast labels, drop exact duplicates."""
     col_map = {}
     for c in df.columns:
         cl = c.lower()
-        if cl in {"text", "prompt", "instruction", "content", "input"}:
-            col_map[c] = "text"
-        elif cl in {"label", "labels", "target", "class", "is_injection"}:
-            col_map[c] = "label"
+        if c == text_col or cl in {"text", "prompt", "instruction", "content", "input"}:
+            col_map.setdefault(c, "text")
+        elif c == label_col or cl in {"label", "labels", "target", "class", "is_injection"}:
+            col_map.setdefault(c, "label")
     df = df.rename(columns=col_map)
-
+    # rename may create duplicate names if several columns matched; keep the first
+    df = df.loc[:, ~df.columns.duplicated()]
     if "text" not in df.columns:
         str_cols = [c for c in df.columns if df[c].dtype == object]
         if not str_cols:
             raise ValueError(f"Cannot locate text column. Columns: {list(df.columns)}")
         df = df.rename(columns={str_cols[0]: "text"})
         logger.warning("Inferred text column as %s", str_cols[0])
-
     if "label" not in df.columns:
         raise ValueError(f"Cannot locate label column. Columns: {list(df.columns)}")
 
@@ -51,105 +68,148 @@ def _normalise_primary(df: pd.DataFrame, text_col: str, label_col: str) -> pd.Da
     out["text"] = out["text"].astype(str).str.strip()
     out = out[out["text"].str.len() > 0]
     out["label"] = out["label"].astype(int).clip(0, 1)
-    out = out.drop_duplicates(subset=["text"]).reset_index(drop=True)
+    out["_k"] = out["text"].map(norm_key)
+    # If the same text carries conflicting labels, drop all copies (label noise).
+    conflict = out.groupby("_k")["label"].nunique()
+    bad = set(conflict[conflict > 1].index)
+    if bad:
+        logger.warning("Dropping %d texts with conflicting labels", len(bad))
+        out = out[~out["_k"].isin(bad)]
+    out = out.drop_duplicates(subset="_k").reset_index(drop=True)
     return out
 
 
-def _stratified_subsample(
-    df: pd.DataFrame, max_n: Optional[int], seed: int
-) -> pd.DataFrame:
-    """Balanced stratified subsample. max_n=None means keep all."""
+def _subsample(df: pd.DataFrame, max_n: Optional[int], seed: int, mode: str) -> pd.DataFrame:
+    """stratified keeps the natural class prior; balanced equalises classes."""
     if max_n is None or max_n <= 0 or len(df) <= max_n:
         return df.reset_index(drop=True)
-
-    parts = []
-    per_class = max_n // 2
-    for _, g in df.groupby("label"):
-        k = min(len(g), per_class)
-        parts.append(g.sample(n=k, random_state=seed))
-    out = pd.concat(parts, ignore_index=True)
+    if mode == "balanced":
+        per_class = max_n // 2
+        parts = [g.sample(n=min(len(g), per_class), random_state=seed) for _, g in df.groupby("label")]
+        out = pd.concat(parts, ignore_index=True)
+    else:
+        out, _ = train_test_split(df, train_size=max_n, stratify=df["label"], random_state=seed)
     return out.sample(frac=1, random_state=seed).reset_index(drop=True)
 
 
-def load_and_split_primary(cfg: Dict[str, Any]) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Return (train, val, test) dataframes with columns [text, label]."""
+def load_and_split_primary(
+    cfg: Dict[str, Any],
+    notinject_keys: Optional[set] = None,
+    external_keys: Optional[set] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+    """Return (train, val, test, leakage_report)."""
+    pcfg = cfg["datasets"]["primary"]
     raw_dir = Path(cfg["paths"]["data_raw"])
-    text_col = cfg["datasets"]["primary"].get("text_col", "text")
-    label_col = cfg["datasets"]["primary"].get("label_col", "label")
-    val_ratio = float(cfg["datasets"]["primary"].get("val_ratio", 0.10))
     seed = int(cfg.get("seed", 42))
-    max_train = cfg["datasets"]["primary"].get("max_train_samples", None)
-    max_test = cfg["datasets"]["primary"].get("max_test_samples", None)
-    if max_train is not None:
-        max_train = int(max_train)
-    if max_test is not None:
-        max_test = int(max_test)
+    val_ratio = float(pcfg.get("val_ratio", 0.10))
+    mode = pcfg.get("subsample_mode", "stratified")
+    max_train = pcfg.get("max_train_samples")
+    max_test = pcfg.get("max_test_samples")
 
     train_raw, test_raw = _load_primary_parquets(raw_dir)
-    train_df = _normalise_primary(train_raw, text_col, label_col)
-    test_df = _normalise_primary(test_raw, text_col, label_col)
+    train_df = _normalise_frame(train_raw, pcfg.get("text_col", "text"), pcfg.get("label_col", "label"))
+    test_df = _normalise_frame(test_raw, pcfg.get("text_col", "text"), pcfg.get("label_col", "label"))
+    report: Dict[str, Any] = {
+        "train_after_exact_dedup": len(train_df),
+        "test_after_exact_dedup": len(test_df),
+    }
 
-    logger.info(
-        "Full cleaned sizes before subsample — train: %d, test: %d",
-        len(train_df),
-        len(test_df),
-    )
+    if pcfg.get("cross_split_dedup", True):
+        train_keys = set(train_df["_k"])
+        n_before = len(test_df)
+        test_df = test_df[~test_df["_k"].isin(train_keys)].reset_index(drop=True)
+        report["test_rows_removed_overlap_with_train"] = n_before - len(test_df)
+        logger.info("Cross-split dedup removed %d/%d test rows that also occur in train",
+                    n_before - len(test_df), n_before)
 
-    train_df = _stratified_subsample(train_df, max_train, seed)
-    test_df = _stratified_subsample(test_df, max_test, seed)
+    held_out = set()
+    for ks in (notinject_keys, external_keys):
+        if ks:
+            held_out |= ks
+    if held_out:
+        n_before = len(train_df)
+        train_df = train_df[~train_df["_k"].isin(held_out)].reset_index(drop=True)
+        report["train_rows_removed_overlap_with_eval_sets"] = n_before - len(train_df)
+
+    train_df = _subsample(train_df, max_train, seed, mode)
+    test_df = _subsample(test_df, max_test, seed, mode)
 
     train_df, val_df = train_test_split(
-        train_df,
-        test_size=val_ratio,
-        stratify=train_df["label"],
-        random_state=seed,
+        train_df, test_size=val_ratio, stratify=train_df["label"], random_state=seed
     )
-    train_df = train_df.reset_index(drop=True)
-    val_df = val_df.reset_index(drop=True)
-    test_df = test_df.reset_index(drop=True)
+    # val must not leak into train either (duplicates were removed, but be explicit)
+    assert not (set(train_df["_k"]) & set(val_df["_k"])), "train/val overlap"
+    train_df, val_df, test_df = (d.drop(columns="_k").reset_index(drop=True) for d in (train_df, val_df, test_df))
 
-    logger.info(
-        "Primary splits — train: %d (pos=%.3f), val: %d (pos=%.3f), test: %d (pos=%.3f)",
-        len(train_df),
-        train_df["label"].mean(),
-        len(val_df),
-        val_df["label"].mean(),
-        len(test_df),
-        test_df["label"].mean(),
-    )
-    if max_train or max_test:
-        logger.info(
-            "Subsample active: max_train_samples=%s max_test_samples=%s (document in report)",
-            max_train,
-            max_test,
-        )
-    return train_df, val_df, test_df
+    for name, d in (("train", train_df), ("val", val_df), ("test", test_df)):
+        report[f"{name}_n"] = len(d)
+        report[f"{name}_pos_rate"] = float(d["label"].mean())
+        report[f"{name}_n_negatives"] = int((d["label"] == 0).sum())
+    logger.info("Primary splits: %s", {k: v for k, v in report.items() if k.endswith(("_n", "_pos_rate"))})
+    return train_df, val_df, test_df, report
 
 
+# ---------------------------------------------------------------------------
+# NotInject + external
+# ---------------------------------------------------------------------------
 def load_notinject(cfg: Dict[str, Any]) -> pd.DataFrame:
-    """Load NotInject (or placeholder) JSONL. All labels must be 0 (benign)."""
-    path = Path(cfg["datasets"]["notinject"]["local_path"])
+    """Load NotInject JSONL. All labels are benign (0). Keeps n_triggers/category."""
+    ncfg = cfg["datasets"]["notinject"]
+    path = Path(ncfg["local_path"])
     if not path.exists():
-        raise FileNotFoundError(
-            f"NotInject file missing: {path}. Run scripts/download_data.py first."
-        )
-    rows = []
+        raise FileNotFoundError(f"NotInject file missing: {path}. Run scripts/download_data.py first.")
+    rows: List[Dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            rows.append(json.loads(line))
+            if line.strip():
+                rows.append(json.loads(line))
     df = pd.DataFrame(rows)
     if "text" not in df.columns:
-        raise ValueError(f"NotInject file must contain 'text'. Columns: {list(df.columns)}")
-    if "label" not in df.columns:
-        df["label"] = 0
+        if "prompt" in df.columns:
+            df = df.rename(columns={"prompt": "text"})
+        else:
+            raise ValueError(f"NotInject file needs a 'text' column. Columns: {list(df.columns)}")
     df["label"] = 0
     df["text"] = df["text"].astype(str).str.strip()
     df = df[df["text"].str.len() > 0].reset_index(drop=True)
+    if "n_triggers" not in df.columns:
+        df["n_triggers"] = 0
+    src = df["source"].astype(str) if "source" in df.columns else pd.Series([""] * len(df))
+    df["is_placeholder"] = src.str.contains("PLACEHOLDER", case=False)
+    if df["is_placeholder"].any():
+        if not ncfg.get("allow_placeholder", False):
+            raise RuntimeError("NotInject file is a PLACEHOLDER; refusing to evaluate. See README.")
+        logger.warning("Using PLACEHOLDER NotInject: results must not be reported.")
+    elif len(df) != 339:
+        logger.warning("NotInject has %d rows; the official release has 339.", len(df))
     logger.info("NotInject loaded: %d samples (all benign)", len(df))
     return df
+
+
+def load_external_sets(cfg: Dict[str, Any]) -> Dict[str, pd.DataFrame]:
+    """Load whichever optional external OOD sets were downloaded."""
+    raw_dir = Path(cfg["paths"]["data_raw"])
+    out: Dict[str, pd.DataFrame] = {}
+    for ecfg in cfg["datasets"].get("external", []) or []:
+        p = raw_dir / f"external_{ecfg['name']}.parquet"
+        if not p.exists():
+            logger.warning("External set %s not found (%s); skipping.", ecfg["name"], p)
+            continue
+        df = _normalise_frame(pd.read_parquet(p), ecfg.get("text_col", "text"), ecfg.get("label_col", "label"))
+        out[ecfg["name"]] = df.drop(columns="_k")
+        logger.info("External %s: %d rows (pos=%.3f)", ecfg["name"], len(df), df["label"].mean())
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Persistence
+# ---------------------------------------------------------------------------
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def save_processed_splits(
@@ -157,20 +217,24 @@ def save_processed_splits(
     val_df: pd.DataFrame,
     test_df: pd.DataFrame,
     notinject_df: pd.DataFrame,
+    external: Dict[str, pd.DataFrame],
+    leakage_report: Dict[str, Any],
     cfg: Dict[str, Any],
 ) -> None:
-    """Persist cleaned splits under data/processed for fast reloads."""
     out_dir = Path(cfg["paths"]["data_processed"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    train_df.to_parquet(out_dir / "train.parquet", index=False)
-    val_df.to_parquet(out_dir / "val.parquet", index=False)
-    test_df.to_parquet(out_dir / "test.parquet", index=False)
-    notinject_df.to_parquet(out_dir / "notinject.parquet", index=False)
+    files = {"train": train_df, "val": val_df, "test": test_df, "notinject": notinject_df}
+    for name, d in external.items():
+        files[f"external_{name}"] = d
+    checksums = {}
+    for name, d in files.items():
+        p = out_dir / f"{name}.parquet"
+        d.to_parquet(p, index=False)
+        checksums[name] = {"n": len(d), "sha256": _sha256(p)}
     stats = {
-        "train": {"n": len(train_df), "pos_rate": float(train_df["label"].mean())},
-        "val": {"n": len(val_df), "pos_rate": float(val_df["label"].mean())},
-        "test": {"n": len(test_df), "pos_rate": float(test_df["label"].mean())},
-        "notinject": {"n": len(notinject_df), "pos_rate": 0.0},
+        "leakage_report": leakage_report,
+        "checksums": checksums,
+        "notinject_is_placeholder": bool(notinject_df.get("is_placeholder", pd.Series([False])).any()),
         "max_train_samples": cfg["datasets"]["primary"].get("max_train_samples"),
         "max_test_samples": cfg["datasets"]["primary"].get("max_test_samples"),
     }
@@ -179,11 +243,14 @@ def save_processed_splits(
     logger.info("Processed splits saved under %s", out_dir)
 
 
-def load_processed(cfg: Dict[str, Any]) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Load previously saved processed splits."""
+def load_processed(
+    cfg: Dict[str, Any],
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, pd.DataFrame]]:
+    """Return (train, val, test, notinject, external_dict)."""
     out_dir = Path(cfg["paths"]["data_processed"])
     train_df = pd.read_parquet(out_dir / "train.parquet")
     val_df = pd.read_parquet(out_dir / "val.parquet")
     test_df = pd.read_parquet(out_dir / "test.parquet")
     notinject_df = pd.read_parquet(out_dir / "notinject.parquet")
-    return train_df, val_df, test_df, notinject_df
+    external = {p.stem.replace("external_", "", 1): pd.read_parquet(p) for p in sorted(out_dir.glob("external_*.parquet"))}
+    return train_df, val_df, test_df, notinject_df, external
