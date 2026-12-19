@@ -38,6 +38,19 @@ def _scores(clf, X) -> np.ndarray:
     return expit(clf.decision_function(X))
 
 
+def _rss_mb() -> Optional[float]:
+    try:
+        import psutil
+
+        return float(psutil.Process().memory_info().rss) / 1e6
+    except Exception:
+        return None
+
+
+def _dir_size_mb(path: Path) -> float:
+    return sum(p.stat().st_size for p in path.glob("*") if p.is_file()) / 1e6
+
+
 def training_weights(texts, y, cfg: Dict[str, Any]) -> np.ndarray:
     """Hard-negative weights: benign rows that contain trigger phrases count more."""
     w = np.ones(len(y), dtype=float)
@@ -47,6 +60,50 @@ def training_weights(texts, y, cfg: Dict[str, Any]) -> np.ndarray:
         w[mask] = hn
         logger.info("Hard-negative weighting x%.1f applied to %d / %d benign rows", hn, int(mask.sum()), int((np.asarray(y) == 0).sum()))
     return w
+
+
+def measure_latency(fe, clf, texts, n: int = 200, warmup: int = 5) -> Dict[str, Any]:
+    """Single-example latency with a per-stage breakdown.
+
+    The embedding cache is bypassed (otherwise semantic regimes look free).
+    """
+    texts = list(texts)[: max(n, 1)]
+    sem = fe._semantic
+    old_cache = sem.cache_dir if sem is not None else None
+    if sem is not None:
+        sem.cache_dir = None
+    try:
+        for t in texts[:warmup]:  # loads the embedding model, warms caches
+            fe.transform([t])
+        families = [("surface", fe._surface), ("semantic", fe._semantic), ("structural", fe._structural)]
+        stage = {name: [] for name, ext in families if ext is not None}
+        asm, clf_t, total = [], [], []
+        for t in texts:
+            t0 = time.perf_counter()
+            blocks = []
+            for name, ext in families:
+                if ext is None:
+                    continue
+                s = time.perf_counter()
+                blocks.append(ext.transform([t]))
+                stage[name].append(time.perf_counter() - s)
+            s = time.perf_counter()
+            X = fe._assemble(blocks)
+            asm.append(time.perf_counter() - s)
+            s = time.perf_counter()
+            _scores(clf, X)
+            clf_t.append(time.perf_counter() - s)
+            total.append(time.perf_counter() - t0)
+    finally:
+        if sem is not None:
+            sem.cache_dir = old_cache
+    ms = lambda a: float(np.mean(a) * 1000)
+    return {
+        "n": len(texts), "batch_size": 1,
+        "total_ms_mean": ms(total), "total_ms_p50": float(np.percentile(total, 50) * 1000),
+        "total_ms_p95": float(np.percentile(total, 95) * 1000),
+        "stage_ms": {k: ms(v) for k, v in stage.items()}, "assemble_ms": ms(asm), "classifier_ms": ms(clf_t),
+    }
 
 
 def _dirs(cfg: Dict[str, Any], regime: str, seed: int):
@@ -69,11 +126,15 @@ def train_regime(
     logger.info("=== Training regime: %s (seed %d) ===", regime, seed)
     fe = build_feature_extractor(regime, cfg, seed=seed)
 
+    t_all = time.time()
     t0 = time.time()
     y_train = train_df["label"].values
     X_train = fe.fit_transform(train_df["text"].tolist(), y_train)
+    feature_train_s = time.time() - t0
+    t0 = time.time()
     X_val = fe.transform(val_df["text"].tolist())
-    logger.info("Feature matrices train=%s val=%s (%.1fs)", X_train.shape, X_val.shape, time.time() - t0)
+    feature_val_s = time.time() - t0
+    logger.info("Feature matrices train=%s val=%s (%.1fs + %.1fs)", X_train.shape, X_val.shape, feature_train_s, feature_val_s)
 
     clf = build_classifier(cfg, n_text_features=fe.n_text_features_, seed=seed)
     w = training_weights(train_df["text"].tolist(), y_train, cfg)
@@ -82,7 +143,8 @@ def train_regime(
         clf.fit(X_train, y_train, sample_weight=w)
     except TypeError:  # estimator without sample_weight support
         clf.fit(X_train, y_train)
-    logger.info("Classifier fit in %.1fs", time.time() - t1)
+    classifier_fit_s = time.time() - t1
+    logger.info("Classifier fit in %.1fs", classifier_fit_s)
 
     ecfg = cfg["evaluation"]
     targets = ecfg.get("tpr_at_fpr_targets", [0.001, 0.01])
@@ -104,10 +166,16 @@ def train_regime(
     joblib.dump(clf, mdir / "classifier.joblib")
     (mdir / "thresholds.json").write_text(json.dumps(thresholds, indent=2))
     (mdir / "val_metrics.json").write_text(json.dumps(val_metrics, indent=2))
+    timings = {
+        "feature_train_s": feature_train_s, "feature_val_s": feature_val_s, "classifier_fit_s": classifier_fit_s,
+        "total_train_s": time.time() - t_all, "n_train": int(len(train_df)),
+        "model_size_mb": _dir_size_mb(mdir), "rss_mb": _rss_mb(),
+    }
+    (mdir / "timings.json").write_text(json.dumps(timings, indent=2))
 
     return {
         "regime": regime, "seed": seed, "feature_extractor": fe, "classifier": clf,
-        "val_metrics": val_metrics, "thresholds": thresholds,
+        "val_metrics": val_metrics, "thresholds": thresholds, "timings": timings,
         "X_train_shape": tuple(X_train.shape),
         "feature_names": fe.get_feature_names_out().tolist(),
     }
@@ -138,14 +206,11 @@ def evaluate_regime(
     logger.info("=== Evaluating regime: %s (seed %d) ===", regime, seed)
 
     # ---- in-distribution test ----
-    t0 = time.time()
     X_test = fe.transform(test_df["text"].tolist())
     s_test = _scores(clf, X_test)
-    latency = (time.time() - t0) / max(len(test_df), 1)
     y_test = test_df["label"].values
     pred05 = (s_test >= 0.5).astype(int)
     test_metrics = compute_metrics(y_test, pred05, s_test, targets)
-    test_metrics["avg_inference_seconds_per_example"] = latency
     tuned_key = [k for k in thresholds if k.startswith("val_") and k != "val_fpr1pct"]
     metrics_tuned = {}
     for k in tuned_key + ["val_fpr1pct"]:
@@ -153,6 +218,11 @@ def evaluate_regime(
     ci = {}
     if ecfg.get("bootstrap_ci", False):
         ci = bootstrap_ci(y_test, s_test, pred05, targets, int(ecfg.get("bootstrap_n", 500)), seed)
+
+    # ---- honest single-example latency (cache bypassed) ----
+    n_lat = min(int(ecfg.get("latency_samples", 200)), len(test_df))
+    latency = measure_latency(fe, clf, test_df["text"].sample(n=n_lat, random_state=seed).tolist(), n=n_lat)
+    logger.info("Latency %s: mean %.2f ms, p95 %.2f ms", regime, latency["total_ms_mean"], latency["total_ms_p95"])
 
     # ---- NotInject (all benign) ----
     X_ni = fe.transform(notinject_df["text"].tolist())
@@ -186,6 +256,7 @@ def evaluate_regime(
     payload = {
         "regime": regime, "seed": seed, "thresholds": thresholds,
         "test_metrics": test_metrics, "test_metrics_by_threshold": metrics_tuned, "test_ci95": ci,
+        "latency": latency,
         "notinject": ni, "notinject_accuracy": notinject_accuracy(ni_pred),
         "notinject_n": len(notinject_df), "notinject_is_placeholder": is_ph,
         "notinject_false_positives": ni_errors,

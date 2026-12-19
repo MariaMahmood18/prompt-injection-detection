@@ -180,6 +180,7 @@ evaluation:
   error_analysis:
     n_fp_examples: 15
     n_fn_examples: 15
+  latency_samples: 200          # single-example latency, embedding cache bypassed
   bootstrap_ci: true
   bootstrap_n: 500
   paired_comparisons:

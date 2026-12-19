@@ -12,6 +12,7 @@ Outputs (under paths.results):
     ablation_runs.json         one row per (regime, seed)
     ablation_summary.json      mean / std over seeds, per regime
     ablation_summary.md        table ready to paste into the report
+    ablation_runtime.md        training time, per-stage latency, model size
     paired_comparisons.json    paired bootstrap deltas between regimes
 """
 
@@ -32,73 +33,11 @@ if str(ROOT) not in sys.path:
 
 from src.data.preprocess import load_processed
 from src.evaluation.metrics import paired_bootstrap, paired_bootstrap_fpr
+from src.evaluation.summary import aggregate, flatten, to_markdown, to_runtime_markdown
 from src.pipeline import evaluate_regime, train_regime
 from src.utils.config import ensure_dirs, load_config, regime_names
 from src.utils.logging import setup_logging
 from src.utils.seed import set_seed
-
-
-def flatten(payload: Dict[str, Any], n_features: int) -> Dict[str, Any]:
-    tm = payload["test_metrics"]
-    th = payload["thresholds"]
-    tuned = next((k for k in th if k.startswith("val_") and k != "val_fpr1pct"), None)
-    row: Dict[str, Any] = {
-        "regime": payload["regime"], "seed": payload["seed"], "n_features": n_features,
-        "test_f1": tm["f1"], "test_precision": tm["precision"], "test_recall": tm["recall"],
-        "test_accuracy": tm["accuracy"], "test_roc_auc": tm["roc_auc"], "test_ap": tm["average_precision"],
-        "tpr_at_0.001_fpr": tm.get("tpr_at_0.001_fpr"), "tpr_at_0.01_fpr": tm.get("tpr_at_0.01_fpr"),
-        "n_test_negatives": tm["n_negatives"],
-        "latency_s": tm.get("avg_inference_seconds_per_example"),
-        "notinject_is_placeholder": payload["notinject_is_placeholder"],
-    }
-    ni = payload["notinject"]
-    for name, key in (("default", "default_0.5"), ("valtuned", tuned), ("valfpr1", "val_fpr1pct")):
-        if key and key in ni:
-            row[f"ni_fpr_{name}"] = ni[key]["fpr"]
-            for g, v in ni[key].get("by_group", {}).items():
-                row[f"ni_acc_{name}_{g}trig"] = v["accuracy"]
-    for ename, m in payload.get("external", {}).items():
-        row[f"ext_{ename}_auc"] = m["roc_auc"]
-        row[f"ext_{ename}_f1"] = m["f1"]
-        row[f"ext_{ename}_recall_at_valfpr1"] = m["at_val_fpr1pct"]["recall"]
-        row[f"ext_{ename}_fpr_at_valfpr1"] = m["at_val_fpr1pct"]["fpr"]
-    return row
-
-
-def aggregate(runs: pd.DataFrame, order: List[str]) -> pd.DataFrame:
-    num = [c for c in runs.columns if c not in ("regime", "seed", "notinject_is_placeholder")]
-    g = runs.groupby("regime")[num]
-    mean, std = g.mean(), g.std(ddof=0).add_suffix("_std")
-    out = pd.concat([mean, std], axis=1).reset_index()
-    out["n_seeds"] = runs.groupby("regime")["seed"].nunique().reindex(out["regime"]).values
-    out["regime"] = pd.Categorical(out["regime"], categories=order, ordered=True)
-    return out.sort_values("regime").reset_index(drop=True)
-
-
-def _fmt(row, col, nd=3):
-    v = row.get(col)
-    if v is None or (isinstance(v, float) and np.isnan(v)):
-        return "–"
-    s = row.get(col + "_std")
-    return f"{v:.{nd}f}" + (f" ± {s:.{nd}f}" if s is not None and not np.isnan(s) and s > 0 else "")
-
-
-def to_markdown(summary: pd.DataFrame, placeholder: bool) -> str:
-    cols = [
-        ("Regime", None), ("F1", "test_f1"), ("AUC", "test_roc_auc"), ("TPR@1%FPR", "tpr_at_0.01_fpr"),
-        ("TPR@0.1%FPR", "tpr_at_0.001_fpr"), ("NotInject FPR @val-1%", "ni_fpr_valfpr1"),
-        ("NotInject FPR @0.5", "ni_fpr_default"), ("#feat", "n_features"),
-    ]
-    ext_cols = sorted({c[:-4] for c in summary.columns if c.startswith("ext_") and c.endswith("_auc")})
-    cols += [(f"{c[4:]} AUC", c + "_auc") for c in ext_cols]
-    lines = ["| " + " | ".join(h for h, _ in cols) + " |", "|" + "|".join("---" for _ in cols) + "|"]
-    for _, r in summary.iterrows():
-        cells = [str(r["regime"])] + [
-            (f"{int(r[c])}" if c == "n_features" else _fmt(r, c)) for _, c in cols[1:]
-        ]
-        lines.append("| " + " | ".join(cells) + " |")
-    note = "\n> **WARNING: NotInject was a PLACEHOLDER. Do not report these numbers.**\n" if placeholder else ""
-    return "\n".join(lines) + "\n" + note
 
 
 def paired_comparisons(cfg: Dict[str, Any], seed: int, regimes_run: List[str]) -> Dict[str, Any]:
@@ -151,9 +90,9 @@ def main() -> None:
             tr = train_regime(regime, train_df, val_df, cfg, seed=seed)
             ev = evaluate_regime(regime, test_df, notinject_df, cfg, fe=tr["feature_extractor"],
                                  clf=tr["classifier"], thresholds=tr["thresholds"], external=external, seed=seed)
-            rows.append(flatten(ev, tr["X_train_shape"][1]))
+            rows.append(flatten(ev, tr["X_train_shape"][1], tr["timings"]))
             logger.info("Row: %s", {k: (round(v, 4) if isinstance(v, float) else v) for k, v in rows[-1].items()
-                                    if not k.startswith(("ni_acc", "ext_"))})
+                                    if not k.startswith(("ni_acc", "ext_", "lat_ms", "train_"))})
 
     res_dir = Path(cfg["paths"]["results"])
     runs = pd.DataFrame(rows)
@@ -163,10 +102,13 @@ def main() -> None:
     placeholder = bool(runs["notinject_is_placeholder"].any())
     md = to_markdown(summary, placeholder)
     (res_dir / "ablation_summary.md").write_text(md, encoding="utf-8")
+    rt = to_runtime_markdown(summary)
+    (res_dir / "ablation_runtime.md").write_text(rt, encoding="utf-8")
     (res_dir / "paired_comparisons.json").write_text(
         json.dumps(paired_comparisons(cfg, seeds[0], regimes), indent=2))
 
     print("\n===== ABLATION SUMMARY (mean ± std over seeds) =====\n" + md)
+    print("===== COMPUTE COST =====\n" + rt)
     print(f"Paired comparisons -> {res_dir / 'paired_comparisons.json'}")
 
 
