@@ -115,7 +115,7 @@ operating points, ROC/PR, score distributions, confusion matrices, external AUC,
 heatmap, paired differences, training time, latency breakdown, cost-versus-quality and the
 group ablation. Figure 11 (seed variance) is produced only when more than one seed is run.
 
-## 6. Limitations (please read)
+## 6. Limitations 
 
 * **Seeds.** The main three-regime table uses seed 42 only. Seed variance is measured only for
   the full hybrid (seeds 42 to 44, from the group ablation) and is large for NotInject FPR
@@ -229,8 +229,6 @@ reports/    PROJECT_STATUS.md
 ```
 
 ## 11. References
-
-All entries were checked to exist (arXiv or proceedings pages). Author lists are abbreviated.
 
 * Li, Liu, et al. *InjecGuard: Benchmarking and Mitigating Over-defense in Prompt Injection Guardrail Models* (released as PIGuard, ACL 2025). Introduces NotInject. arXiv 2410.22770.
 * Akinrele et al. *Prompt Injection Detection is Regime-Dependent: A Deployment-Aware Evaluation with Interpretable Structural Signals.* PMLR 348, 2026. arXiv 2605.26999. Closest prior work.
