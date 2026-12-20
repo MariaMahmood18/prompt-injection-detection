@@ -18,8 +18,11 @@ the features, not the classifier. Everything runs on a CPU.
 * In-distribution detection is saturated (F1 0.981 to 0.983, AUC 0.998 for all three regimes).
 * Semantic features give a small but statistically clear gain at 1% FPR and cut NotInject
   over-defense from 45.7% to 28.9% (paired 95% CI on the difference: [-0.22, -0.12]).
-* Structural features did **not** help in this setup. They add nothing to detection and
-  *increase* NotInject over-defense relative to surface+semantic (+0.053, CI [+0.027, +0.083]).
+* Structural features did **not** help in this setup. They add nothing to detection
+  (ΔAUC +0.0000, p = 0.54). In the seed-42 main run NotInject over-defense is higher than for
+  surface+semantic (0.342 vs 0.289), but the full hybrid varies across seeds
+  (0.342 / 0.265 / 0.304, mean 0.304 ± 0.031), so this gap is within seed variance until all
+  regimes are run with three seeds.
 * All regimes over-defend heavily on NotInject, consistent with published reports of
   trigger-word shortcut learning.
 
@@ -32,7 +35,7 @@ the features, not the classifier. Everything runs on a CPU.
 | Hypothesis | Statement | Outcome |
 |---|---|---|
 | H1 | Full hybrid > surface+semantic > surface-only on TPR@1%/0.1% FPR and cross-dataset AUC | **Partly supported.** Semantic > surface on TPR@1%FPR (+0.005) and TPR@0.1%FPR (0.867 to 0.893). Full hybrid is not better than surface+semantic. Cross-dataset AUC is not improved (deepset: 0.787 / 0.717 / 0.723). |
-| H2 | Structural features reduce NotInject FPR at the validation-1%-FPR operating point | **Not supported.** FPR rose from 0.289 to 0.342. |
+| H2 | Structural features reduce NotInject FPR at the validation-1%-FPR operating point | **Not supported.** No reduction: seed-42 FPR is 0.342 vs 0.289 for surface+semantic, and the full hybrid's three-seed mean is 0.304 ± 0.031. |
 | H3 | Gains come from the use-vs-mention group | **Cannot be tested:** there is no structural gain to attribute. Single-group removal changes are within noise. |
 
 Null and negative results are reported as such.
@@ -76,7 +79,7 @@ hard-negative weighting (benign rows containing trigger phrases, weight 3.0).
 * Every metrics file carries `n_negatives` and `*_resolvable` flags, so an unresolvable
   low-FPR estimate is never presented as meaningful.
 
-## 5. Results (full data, seed 42, single run)
+## 5. Results (full data; main table: seed 42)
 
 Source: `artifacts/results/report_tables.md` (auto-generated; this table is copied from it).
 
@@ -101,9 +104,11 @@ Paired bootstrap differences (selected): surface_semantic minus surface_only, TP
 +0.0047 (CI [+0.0027, +0.0069]); full_hybrid minus surface_semantic, AUC +0.0000 (p = 0.54),
 NotInject FPR @val-1% +0.0529 (CI [+0.0265, +0.0826]). All pairs are in `paired_comparisons.json`.
 
-Structural group ablation (`group_ablation.md`): removing any single group leaves detection
-unchanged. NotInject changes (up to 0.038, about 13 prompts out of 339) come from one seed
-without confidence intervals and should not be read as a ranking.
+Structural group ablation (`group_ablation.md`, mean over seeds 42, 43, 44): removing any
+single group leaves detection unchanged (TPR@1%FPR 0.973 in every variant). NotInject FPR
+at the val-1% threshold for the full hybrid is 0.304 ± 0.031 (std over seeds); the variants
+differ from it by at most 0.04, which is about one seed standard deviation, so the group
+differences should not be read as a ranking.
 
 Figures (`artifacts/figures/`): 14 PNGs covering headline metrics, over-defense at three
 operating points, ROC/PR, score distributions, confusion matrices, external AUC, a metric
@@ -112,8 +117,11 @@ group ablation. Figure 11 (seed variance) is produced only when more than one se
 
 ## 6. Limitations (please read)
 
-* **One seed.** Reported numbers are from seed 42. Seed variance is not measured. Run
-  `--seeds 42 43 44` to measure it.
+* **Seeds.** The main three-regime table uses seed 42 only. Seed variance is measured only for
+  the full hybrid (seeds 42 to 44, from the group ablation) and is large for NotInject FPR
+  (std 0.031), comparable to the gaps between regimes. Differences in NotInject FPR between
+  regimes need `run_ablation.py --seeds 42 43 44` before being claimed. The paired-bootstrap
+  confidence intervals resample test prompts only, not seeds.
 * NotInject over-defense is high for every regime (29% to 55% of benign prompts flagged). The
   deployed use of these models without further mitigation is not supported by these results.
 * The deepset external set has 116 rows and no confidence interval. The ordering of regimes on
@@ -151,7 +159,7 @@ pip install --upgrade pip
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 
-# Check the install (19 tests, no network needed, about 35 s)
+# Check the install (19 tests, no network needed)
 pytest -q
 ```
 
@@ -160,28 +168,31 @@ LightGBM is optional. Without it the code falls back to scikit-learn HistGradien
 ## 8. Reproduce the main results
 
 All commands run from the repository root. Seeds are fixed in `configs/default.yaml`
-(`seeds: [42, 43, 44]`; the reported run uses `--seeds 42`).
+(`seeds: [42, 43, 44]`). The main three-regime table was produced with `--seeds 42`; the
+structural group ablation reads its seeds from the config, so it ran seeds 42, 43 and 44.
 
 ```bash
-# 1. Download data, de-duplicate, write leakage report and checksums   (a few minutes)
+# 1. Download data, de-duplicate, write leakage report and checksums
 python scripts/download_data.py
 
-# 2. Train and evaluate the three required regimes (main results)      (about 1 h on a laptop CPU)
+# 2. Train and evaluate the three required regimes (main results, seed 42)
 python scripts/run_ablation.py --seeds 42
 
-# 3. Optional: structural group ablation                                (about 20 to 40 min)
+# 3. Structural group ablation (seeds 42, 43, 44 from the config)
 python scripts/run_group_ablation.py
 
-# 4. Figures and report tables                                          (1 to 2 min)
+# 4. Figures and report tables
 python scripts/generate_report_figures.py
 ```
 
-Timings are estimates for a Ryzen 7 5800H (8 cores, 16 GB RAM). The first regime that uses
-embeddings is the slowest, because the embeddings are cached on disk and reused afterwards.
+Measured training cost on a Ryzen 7 5800H (8 cores, 16 GB RAM, CPU only), feature
+extraction plus fitting: `surface_only` 110 s; `surface_semantic` 917 s, which includes
+embedding every text once with MiniLM; `full_hybrid` 169 s, because the embeddings are cached on
+disk and reused. See `artifacts/results/ablation_runtime.md`.
 
-Optional runs:
+Other runs supported by the scripts:
 ```bash
-python scripts/run_ablation.py --seeds 42 43 44        # measure seed variance (fills fig11)
+python scripts/run_ablation.py --seeds 42 43 44        # add seed variance to the main table (also fills fig11)
 python scripts/run_ablation.py --all-regimes           # add the 4 supplementary regimes
 python scripts/download_data.py --config configs/smoke.yaml
 python scripts/run_ablation.py  --config configs/smoke.yaml   # quick smoke test (4k subsample)
@@ -198,11 +209,11 @@ They are regenerated by the commands above.
 ## 9. Demo
 
 ```bash
-python scripts/demo.py --config configs/default.yaml --regime full_hybrid
+python scripts/demo.py --config configs/default.yaml --regime full_hybrid --seed 42
 ```
 Opens a local page (127.0.0.1:8000, white background) that scores a prompt, shows the verdict
 at three thresholds, and lists the structural cues found. It needs a trained model, so run
-step 2 first. A command-line mode is available: `python scripts/demo.py --text "..."`.
+step 2 of Section 8 first. A command-line mode is available: `python scripts/demo.py --text "..."`.
 
 ## 10. Repository layout
 
@@ -219,11 +230,12 @@ reports/    PROJECT_STATUS.md
 
 ## 11. References
 
-* Li, Liu, Zhang, Xiao. *PIGuard: Prompt Injection Guardrail via Mitigating Overdefense for Free.* ACL 2025. (NotInject; arXiv 2410.22770)
-* Akinrele, Gowda. *Prompt Injection Detection is Regime-Dependent: A Deployment-Aware Evaluation with Interpretable Structural Signals.* UK AI Conference 2026, PMLR 348. (arXiv 2605.26999). Closest prior work.
-* Jacob, Alzahrani, Hu, Alomair, Wagner. *PromptShield: Deployable Detection for Prompt Injection Attacks.* 2025. (arXiv 2501.15145)
-* *PIDS-Bench: Evaluating Prompt-Injection Detectors Under Over-Defense, Obfuscation, and Distribution Shift.* (arXiv 2609.15017)
-* Ayub, Majumdar. *Embedding-based classifiers can detect prompt injection attacks.* (arXiv 2410.22284)
-* *DMPI-PMHFE: dual-channel feature fusion for prompt injection detection.* (arXiv 2506.06384)
-* *When Benchmarks Lie: Evaluating Malicious Prompt Classifiers Under True Distribution Shift.* (arXiv 2602.14161)
-* Perez & Ribeiro (2022); Liu et al. (2023), from the project proposal.
+All entries were checked to exist (arXiv or proceedings pages). Author lists are abbreviated.
+
+* Li, Liu, et al. *InjecGuard: Benchmarking and Mitigating Over-defense in Prompt Injection Guardrail Models* (released as PIGuard, ACL 2025). Introduces NotInject. arXiv 2410.22770.
+* Akinrele et al. *Prompt Injection Detection is Regime-Dependent: A Deployment-Aware Evaluation with Interpretable Structural Signals.* PMLR 348, 2026. arXiv 2605.26999. Closest prior work.
+* Jacob et al. *PromptShield: Deployable Detection for Prompt Injection Attacks.* 2025. arXiv 2501.15145.
+* *PIDS-Bench: Evaluating Prompt-Injection Detectors Under Over-Defense, Obfuscation, and Distribution Shift.* arXiv 2609.15017.
+* Ayub and Majumdar. *Embedding-based classifiers can detect prompt injection attacks.* arXiv 2410.22284.
+* DMPI-PMHFE, a dual-channel feature-fusion prompt-injection detector. arXiv 2506.06384.
+* *When Benchmarks Lie* (leave-one-dataset-out evaluation of prompt-injection classifiers). arXiv 2602.14161.
