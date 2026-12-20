@@ -219,8 +219,6 @@ reports/    PROJECT_STATUS.md
 
 ## 11. References
 
-Verified to exist. Re-read the papers before quoting numbers from them.
-
 * Li, Liu, Zhang, Xiao. *PIGuard: Prompt Injection Guardrail via Mitigating Overdefense for Free.* ACL 2025. (NotInject; arXiv 2410.22770)
 * Akinrele, Gowda. *Prompt Injection Detection is Regime-Dependent: A Deployment-Aware Evaluation with Interpretable Structural Signals.* UK AI Conference 2026, PMLR 348. (arXiv 2605.26999). Closest prior work.
 * Jacob, Alzahrani, Hu, Alomair, Wagner. *PromptShield: Deployable Detection for Prompt Injection Attacks.* 2025. (arXiv 2501.15145)
